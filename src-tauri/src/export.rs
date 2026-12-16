@@ -86,13 +86,9 @@ pub async fn gather_report_data(
 
     let mut prev_map: HashMap<(i64, i64), String> = HashMap::new();
     if config.include_progress_notes {
-        let prev_snap: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM snapshots WHERE id < ? ORDER BY id DESC LIMIT 1",
-        )
-        .bind(config.snapshot_id)
-        .fetch_optional(db)
-        .await
-        .map_err(db_err)?;
+        let prev_snap = crate::snapshot::previous_snapshot_id(db, config.snapshot_id)
+            .await
+            .map_err(db_err)?;
 
         if let Some(pid) = prev_snap {
             let prev_values: Vec<(i64, i64, String)> = sqlx::query_as(&format!(

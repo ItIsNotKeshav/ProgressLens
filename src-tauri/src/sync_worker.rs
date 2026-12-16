@@ -2,6 +2,7 @@
 // sync_worker.rs — Background auto-sync (45s polling) + force sync
 // ──────────────────────────────────────────────────────────────
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,8 +16,8 @@ use crate::snapshot;
 
 /// Shared state for sync coordination — stored in Tauri managed state.
 pub struct SyncState {
-    /// Hash of the last raw API response (per sheet URL)
-    pub last_hash: Mutex<u64>,
+    /// Hash of the last raw API response, per sheet id
+    pub last_hash: Mutex<HashMap<i64, u64>>,
     /// Timestamp of the last successful sync
     pub last_sync_at: Mutex<Option<Instant>>,
     /// Debounce guard: last time a webhook-triggered sync ran
@@ -26,7 +27,7 @@ pub struct SyncState {
 impl SyncState {
     pub fn new() -> Self {
         Self {
-            last_hash: Mutex::new(0),
+            last_hash: Mutex::new(HashMap::new()),
             last_sync_at: Mutex::new(None),
             last_trigger_at: Mutex::new(None),
         }
@@ -48,9 +49,9 @@ pub async fn try_sync_if_changed(
     sync_state: &SyncState,
     force: bool,
 ) -> Result<bool, String> {
-    // Get all sheets from DB
+    // Get all real (non-mock) sheets from DB
     let sheet_rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, url FROM sheets ORDER BY id ASC")
+        sqlx::query_as("SELECT id, url FROM sheets WHERE url NOT LIKE 'mock-%' ORDER BY id ASC")
             .fetch_all(db)
             .await
             .map_err(|e| e.to_string())?;
@@ -59,14 +60,12 @@ pub async fn try_sync_if_changed(
         return Ok(false);
     }
 
-    let access_token = auth::get_access_token(data_dir).await?;
+    // Never open the browser from a sync: background and webhook syncs have
+    // nobody watching, and the OAuth listener would block until someone signs in.
+    let access_token = auth::get_access_token_noninteractive(data_dir).await?;
     let mut any_changed = false;
 
     for (sheet_id, sheet_url) in &sheet_rows {
-        // Skip mock sheets
-        if sheet_url.starts_with("mock-") {
-            continue;
-        }
 
         let raw_body = match sheets::fetch_sheet_raw(sheet_url, &access_token).await {
             Ok(body) => body,
@@ -79,8 +78,8 @@ pub async fn try_sync_if_changed(
         let new_hash = hash_string(&raw_body);
 
         if !force {
-            let last = *sync_state.last_hash.lock().await;
-            if last != 0 && last == new_hash {
+            let last = sync_state.last_hash.lock().await.get(sheet_id).copied();
+            if last == Some(new_hash) {
                 log::debug!("Auto-sync: sheet {} unchanged (hash match)", sheet_id);
                 continue;
             }
@@ -91,12 +90,13 @@ pub async fn try_sync_if_changed(
 
         let sheet_data = sheets::parse_sheet_response(&raw_body)?;
 
-        let (roll_key, name_key) = snapshot::detect_identity_columns(&sheet_data);
+        let (roll_key, name_key) =
+            snapshot::resolve_identity_columns(db, *sheet_id, &sheet_data).await?;
         let snapshot_result =
             snapshot::save_snapshot(db, *sheet_id, &sheet_data, &roll_key, &name_key).await?;
 
         // Update hash
-        *sync_state.last_hash.lock().await = new_hash;
+        sync_state.last_hash.lock().await.insert(*sheet_id, new_hash);
         any_changed |= snapshot_result.created;
     }
 

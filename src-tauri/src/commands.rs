@@ -21,6 +21,24 @@ fn db_err(e: sqlx::Error) -> String {
     e.to_string()
 }
 
+/// Escape text for safe interpolation into HTML. Sheet cells, labels and
+/// names are user-controlled, and the report is rendered inside the app's
+/// webview, so unescaped values could run script with access to Tauri IPC.
+pub(crate) fn html_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 // ─── authenticate_google ───────────────────────────────────────────────────
 
 /// Trigger Google OAuth2 flow.  If a stored refresh token exists, silently
@@ -40,12 +58,22 @@ pub async fn authenticate_google(
 pub async fn preview_sheet(
     sheet_url: String,
     data_dir: State<'_, PathBuf>,
+    db: State<'_, SqlitePool>,
 ) -> Result<Vec<FieldConfig>, String> {
     log::info!("preview_sheet: {}", sheet_url);
     let access_token = auth::get_access_token(&data_dir).await?;
     let sheet_data = sheets::fetch_sheet(&sheet_url, &access_token).await?;
 
-    let (roll_key, name_key) = snapshot::detect_identity_columns(&sheet_data);
+    // An already-linked sheet keeps its stored identity columns.
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM sheets WHERE url = ?")
+        .bind(&sheet_url)
+        .fetch_optional(db.inner())
+        .await
+        .map_err(db_err)?;
+    let (roll_key, name_key) = match existing {
+        Some(sheet_id) => snapshot::resolve_identity_columns(db.inner(), sheet_id, &sheet_data).await?,
+        None => snapshot::detect_identity_columns(&sheet_data),
+    };
 
     let configs: Vec<FieldConfig> = sheet_data.headers.into_iter().filter_map(|h| {
         if h.field_key == roll_key || h.field_key == name_key {
@@ -98,8 +126,8 @@ pub async fn sync_from_sheet(
         .await
         .map_err(db_err)?;
 
-    // 4. Auto-detect identity columns (still needed for snapshot payload mapping)
-    let (roll_key, name_key) = snapshot::detect_identity_columns(&sheet_data);
+    // 4. Identity columns (detected on first link, then remembered per sheet)
+    let (roll_key, name_key) = snapshot::resolve_identity_columns(db_pool, sheet_id, &sheet_data).await?;
 
     // 5. Upsert field configurations
     for config in configs {
@@ -164,16 +192,10 @@ pub async fn sync_sheet(
 
     let fields_detected = sheet_data.headers.len();
     let source_label = sheet_data.source_label.clone();
-    
-    // update label just in case
-    sqlx::query("UPDATE sheets SET label = ? WHERE id = ?")
-        .bind(&source_label)
-        .bind(sheet_id)
-        .execute(db_pool)
-        .await
-        .map_err(db_err)?;
+    // The sheet's display label is left alone here: it may be a custom name
+    // the user chose when linking the sheet.
 
-    let (roll_key, name_key) = snapshot::detect_identity_columns(&sheet_data);
+    let (roll_key, name_key) = snapshot::resolve_identity_columns(db_pool, sheet_id, &sheet_data).await?;
     let students_upserted = sheet_data.rows.len();
     let snapshot_result =
         snapshot::save_snapshot(db_pool, sheet_id,  &sheet_data, &roll_key, &name_key).await?;
@@ -213,6 +235,14 @@ pub async fn get_diff(
     db: State<'_, SqlitePool>,
 ) -> Result<DiffResult, String> {
     log::info!("get_diff: {} vs {}", snapshot_a, snapshot_b);
+    let sheet_a = snapshot::sheet_of_snapshot(db.inner(), snapshot_a).await.map_err(db_err)?;
+    let sheet_b = snapshot::sheet_of_snapshot(db.inner(), snapshot_b).await.map_err(db_err)?;
+    if sheet_a.is_none() || sheet_b.is_none() {
+        return Err("Snapshot not found.".into());
+    }
+    if sheet_a != sheet_b {
+        return Err("Both snapshots must come from the same sheet.".into());
+    }
     diff::compute_diff(db.inner(), snapshot_a, snapshot_b).await
 }
 
@@ -271,10 +301,16 @@ pub async fn get_all_students(
         entry.values.insert(sheet_key, value);
     }
 
-    // Also include students that exist but have no values in this snapshot
-    let all_students: Vec<(i64, String, String)> =
-        sqlx::query_as("SELECT id, name, roll_number FROM students ORDER BY roll_number")
-            .fetch_all(db.inner())
+    // Also include this sheet's students that have no values in this snapshot.
+    // (The students table is shared by every linked sheet, so scope it.)
+    let all_students: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT s.id, s.name, s.roll_number FROM students s \
+         JOIN student_values sv ON sv.student_id = s.id \
+         JOIN snapshots snap ON snap.id = sv.snapshot_id \
+         WHERE snap.sheet_id = ? ORDER BY s.roll_number",
+    )
+    .bind(sheet_id)
+    .fetch_all(db.inner())
             .await
             .map_err(db_err)?;
 
@@ -538,8 +574,9 @@ pub async fn get_dashboard_stats(
         "SELECT COUNT(DISTINCT sv.student_id) \
          FROM student_values sv \
          JOIN snapshots snap ON snap.id = sv.snapshot_id \
-         WHERE snap.synced_at >= datetime('now', '-7 days')"
+         WHERE snap.sheet_id = ? AND snap.synced_at >= datetime('now', '-7 days')"
     )
+    .bind(sheet_id)
     .fetch_one(db_pool)
     .await
     .unwrap_or(0);
@@ -593,17 +630,19 @@ pub async fn get_dashboard_stats(
          JOIN snapshots snap ON snap.id = sv.snapshot_id \
          JOIN students s ON s.id = sv.student_id \
          JOIN fields f ON f.id = sv.field_id \
-         JOIN (SELECT id FROM snapshots WHERE id <= ? ORDER BY id DESC LIMIT 5) recent_snaps \
+         JOIN (SELECT id FROM snapshots WHERE id <= ? AND sheet_id = ? ORDER BY id DESC LIMIT 5) recent_snaps \
            ON recent_snaps.id = sv.snapshot_id \
          LEFT JOIN student_values prev_sv ON prev_sv.student_id = sv.student_id \
                                       AND prev_sv.field_id = sv.field_id \
                                       AND prev_sv.snapshot_id = ( \
-                                          SELECT MAX(id) FROM snapshots WHERE id < sv.snapshot_id \
+                                          SELECT MAX(p.id) FROM snapshots p \
+                                          WHERE p.id < sv.snapshot_id AND p.sheet_id = snap.sheet_id \
                                       ) \
          WHERE prev_sv.value IS NOT NULL AND prev_sv.value != sv.value \
          ORDER BY sv.snapshot_id DESC, s.name ASC, f.label ASC LIMIT 10"
     )
     .bind(snap_id)
+    .bind(sheet_id)
     .fetch_all(db_pool)
     .await
     .unwrap_or_default();
@@ -634,9 +673,16 @@ pub async fn get_level_stats(
 
     // 1. Get all fields of type 'level' (and optionally include_in_dashboard = 1 if desired, but we'll get all levels)
     // Actually per user, "for each 'level' typed field".
+    // Scope to the snapshot's own sheet: fields and students are shared tables.
+    let sheet_id = snapshot::sheet_of_snapshot(db_pool, snapshot_id)
+        .await
+        .map_err(db_err)?
+        .ok_or("Snapshot not found")?;
+
     let level_fields: Vec<(i64, String, Option<f64>)> = sqlx::query_as(
-        "SELECT id, COALESCE(display_name, label), max_value FROM fields WHERE data_type = 'level' ORDER BY id"
+        "SELECT id, COALESCE(display_name, label), max_value FROM fields WHERE data_type = 'level' AND sheet_id = ? ORDER BY id"
     )
+    .bind(sheet_id)
     .fetch_all(db_pool)
     .await
     .map_err(db_err)?;
@@ -662,13 +708,16 @@ pub async fn get_level_stats(
     // 2. Get students mapped to their levels
     let rows: Vec<(i64, String, String, i64, Option<String>)> = sqlx::query_as(
         "SELECT s.id, s.name, s.roll_number, f.id, sv.value \
-         FROM students s \
+         FROM (SELECT DISTINCT student_id FROM student_values WHERE snapshot_id = ?) in_snap \
+         JOIN students s ON s.id = in_snap.student_id \
          CROSS JOIN fields f \
          LEFT JOIN student_values sv ON sv.student_id = s.id AND sv.field_id = f.id AND sv.snapshot_id = ? \
-         WHERE f.data_type = 'level' \
+         WHERE f.data_type = 'level' AND f.sheet_id = ? \
          ORDER BY s.id, f.id"
     )
     .bind(snapshot_id)
+    .bind(snapshot_id)
+    .bind(sheet_id)
     .fetch_all(db_pool)
     .await
     .map_err(db_err)?;
@@ -797,9 +846,9 @@ pub async fn generate_report(
 
     let mut prev_map: HashMap<(i64, i64), String> = HashMap::new();
     if config.include_progress_notes {
-        let prev_snap: Option<i64> = sqlx::query_scalar("SELECT id FROM snapshots WHERE id < ? ORDER BY id DESC LIMIT 1")
-            .bind(config.snapshot_id)
-            .fetch_optional(db_pool).await.map_err(db_err)?;
+        let prev_snap = snapshot::previous_snapshot_id(db_pool, config.snapshot_id)
+            .await
+            .map_err(db_err)?;
 
         if let Some(pid) = prev_snap {
             let prev_values: Vec<(i64, i64, String)> = sqlx::query_as(&format!(
@@ -834,7 +883,7 @@ pub async fn generate_report(
             if count > 0 {
                 summary.push_str(&format!(
                     "<div class='summary-card'><h3>Average: {}</h3><p>{:.1}</p></div>",
-                    label, sum / count as f64
+                    html_escape(label), sum / count as f64
                 ));
             }
         } else if dtype_str == "level" || dtype_str == "categorical" {
@@ -847,11 +896,11 @@ pub async fn generate_report(
                 }
             }
             if !counts.is_empty() {
-                summary.push_str(&format!("<div class='summary-card'><h3>Levels: {}</h3><div style='font-size:13px; margin-top:4px;'>", label));
+                summary.push_str(&format!("<div class='summary-card'><h3>Levels: {}</h3><div style='font-size:13px; margin-top:4px;'>", html_escape(label)));
                 let mut levels: Vec<_> = counts.into_iter().collect();
                 levels.sort_by(|a, b| a.0.cmp(&b.0));
                 for (lvl, count) in levels {
-                    summary.push_str(&format!("<div>{}: <b>{}</b></div>", lvl, count));
+                    summary.push_str(&format!("<div>{}: <b>{}</b></div>", html_escape(&lvl), count));
                 }
                 summary.push_str("</div></div>");
             }
@@ -869,7 +918,7 @@ pub async fn generate_report(
         table_rows.push_str("<tr>");
         table_rows.push_str(&format!(
             "<td><div class='student-name'>{}</div><div class='student-roll'>{}</div></td>",
-            name, roll
+            html_escape(name), html_escape(roll)
         ));
 
         let mut improved = 0;
@@ -929,7 +978,7 @@ pub async fn generate_report(
                 }
             }
 
-            table_rows.push_str(&format!("<td class='{}'>{}</td>", td_class, val_str));
+            table_rows.push_str(&format!("<td class='{}'>{}</td>", td_class, html_escape(&val_str)));
         }
         table_rows.push_str("</tr>");
 
@@ -943,7 +992,7 @@ pub async fn generate_report(
 
     let mut ths = String::new();
     for (_, label, _) in &fields {
-        ths.push_str(&format!("<th>{}</th>", label));
+        ths.push_str(&format!("<th>{}</th>", html_escape(label)));
     }
 
     let now = chrono::Utc::now().format("%b %d, %Y at %I:%M %p UTC");
@@ -1107,7 +1156,7 @@ pub async fn generate_report(
 
   <div class='footer'>Generated by ProgressLens &middot; {}</div>
 </body>
-</html>"#, snap_label, snap_synced, summary_html, ths, table_rows, now);
+</html>"#, html_escape(&snap_label), html_escape(&snap_synced), summary_html, ths, table_rows, now);
 
     Ok(html)
 }
@@ -1529,4 +1578,19 @@ pub async fn reject_operation(
 
     tx.commit().await.map_err(db_err)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::html_escape;
+
+    #[test]
+    fn html_escape_neutralises_markup_from_sheet_cells() {
+        assert_eq!(
+            html_escape(r#"<img src=x onerror="alert(1)">"#),
+            "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"
+        );
+        assert_eq!(html_escape("Tom & Jerry's"), "Tom &amp; Jerry&#39;s");
+        assert_eq!(html_escape("Rahul K"), "Rahul K");
+    }
 }
